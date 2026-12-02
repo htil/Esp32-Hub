@@ -1,28 +1,38 @@
-# ESP32 Flash Lab
+# ESP32 Hub
 
-A browser-based workbench for onboarding, flashing, and monitoring **Freenove ESP32-WROVER** boards—bridging initial **Web Serial** USB configuration with real-time **Wi-Fi WebSocket** telemetry.
+A browser workbench for the Freenove ESP32-WROVER. Use USB to identify the board, flash firmware, and send Wi-Fi settings. The joystick and IMU views include simulation and can show USB telemetry from compatible firmware. A local Node hub relays WebSocket messages for the Live dashboard.
 
----
+## Run locally
 
-## Current Features
+Requires Node.js 18 or newer. Use desktop Chrome or Edge for Web Serial.
 
-* **1 · Setup (USB / Web Serial):** Connect via the CH340 USB-UART bridge (`navigator.serial`), handshake with the ROM bootloader (`esptool-js`), verify silicon identity/MAC eFuse, and stream compiled ESP32 `.bin` firmware partitions.
-* **Over-the-Serial Wi-Fi Provisioning:** Push SSID, password, and Control Hub host configuration as a single JSON line at `115200` baud directly into Non-Volatile Storage (NVS).
-* **2 · Live (Wi-Fi / Control Hub):** Bi-directional wireless communication (`ws://localhost:8080/ws`) shifting data streams seamlessly from serial cables to wireless WebSockets.
-* **Interactive Visualizations:** Live dashboards for multi-device tracking, IMU 3D orientation, and joystick telemetry (`Three.js`), complete with built-in fallback simulation modes.
+```sh
+npm start
+```
 
----
+Open [http://localhost:8080](http://localhost:8080). Try **Simulate board** in Setup or run the joystick simulation without hardware. The browser loads esptool-js and Three.js from CDNs.
 
-## What’s Next: Roadmap
+## Flash and check the joystick
 
-* **Multi-Device Connectivity:** Scaling the local Control Hub to manage and route telemetry for multiple concurrent ESP32-WROVER boards simultaneously.
-* **Resilient NVS Wi-Fi Fallback:** Enhancing the initial NVS Wi-Fi configuration routine to automatically handle unexpected network drops and reconnect gracefully without requiring a hard reboot or manual re-flashing.
+1. Plug in the WROVER and choose **Connect board** in Setup.
+2. Choose **Add image** and select `joystick_ball.ino.merged.bin` at offset `0x0`.
+3. Review the flash checks and select **Flash**. This is a factory image. It overwrites NVS and any saved Wi-Fi settings even when **Erase all flash first** is unchecked.
+4. Open the joystick view and choose **Listen on USB**. Run the self-test with the stick at rest, then check axis readings and the button.
 
----
+The checkout contains the compiled factory image. An app-only update requires a separately built application binary and a matching partition layout. The firmware source and build configuration are needed to reproduce the image.
 
-## Quick Start
+## Enable the LAN hub
 
-1. **Start the Control Hub:**
-   ```bash
-   npm install
-   npm start
+The server binds to loopback by default. To accept board connections, start it on a trusted LAN.
+
+```sh
+HOST=0.0.0.0 npm start
+```
+
+On PowerShell, run `$env:HOST = '0.0.0.0'; npm start`. Keep the browser on localhost for Web Serial and use the computer's LAN IP in the board's **Hub host** field. The Live dashboard connects to `ws://localhost:8080/ws` by default. The relay accepts connections without authentication, so keep it off public or shared networks.
+
+## Firmware and browser interfaces
+
+- USB connection and provisioning at 115200 baud. The browser sends newline-delimited JSON and waits for the firmware to acknowledge that Wi-Fi settings were saved.
+- The USB joystick view uses firmware identity, self-test results, and sequenced joystick samples. The Live view uses a separate protocol with `device_id` and capability announcements.
+- Next steps are publishing the firmware source and build settings and checking Wi-Fi reconnect and multi-board behavior on hardware.
