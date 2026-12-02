@@ -970,14 +970,27 @@ async function loadEsptool(){
 const S = { port:null, transport:null, loader:null, info:null, sim:false, reader:null, monitoring:false };
 const terminal = { clean(){}, writeLine(d){ log('debug','esptool',d); }, write(d){ if(d.trim()) log('debug','esptool',d.trim()); } };
 
+let connected = false;
+let serialBusy = false;
+let disconnecting = null;
 function setConnected(on){
-  $('#bConnect').disabled=on; $('#bDisconnect').disabled=!on; $('#bFlash').disabled=!on; $('#bWifi').disabled=!on;
-  $('#bMon').disabled=!on; $('#bReset').disabled=!on; $('#bErase').disabled=!on;
+  connected = on;
+  const busy = serialBusy || !!disconnecting;
+  $('#bConnect').disabled = on || busy;
+  for (const id of ['#bDisconnect','#bFlash','#bWifi','#bMon','#bReset','#bErase']) {
+    $(id).disabled = !on || busy;
+  }
+  for (const id of ['#bImuListen','#bJoyListen','#bImuTest','#bJoyTest']) $(id).disabled = busy;
+}
+function setSerialBusy(busy){
+  serialBusy = busy;
+  setConnected(connected);
 }
 
 /* ---------- connect + identify ---------- */
 $('#bConnect').onclick = async () => {
-  resetSteps(); S.sim = $('#simMode').checked;
+  setSerialBusy(true);
+  resetSteps(); S.flashMB = null; S.sim = $('#simMode').checked;
   try {
     step('port','run');
     if (S.sim) { await simConnect(); return; }
@@ -1006,10 +1019,14 @@ $('#bConnect').onclick = async () => {
     try { const fid = await (S.loader.readFlashId ? S.loader.readFlashId() : S.loader.read_flash_id()); const code=(fid>>16)&0xff;
       if (code>=0x12 && code<=0x1A) S.flashMB = (1<<code)/1048576; log('info','id',`Flash chip ${S.flashMB||'?'} MB`, '0x'+fid.toString(16)); }
     catch(e){ log('warn','id','Could not read the flash ID; checks assume 4 MB', e.message); }
+    if (disconnecting || !S.port) throw new Error('Board disconnected during identification.');
     setIdentity({ mac, chip: chipDesc, features, xtal, bridge: bridgeName(pinfo) });
     step('id','ok');
     setConnected(true);
-  } catch (err) { failStep(err); }
+  } catch (err) {
+    failStep(err);
+    await disconnectBoard('No port');
+  } finally { setSerialBusy(false); }
 };
 
 function failStep(err){
@@ -1034,33 +1051,65 @@ function setIdentity(d){
   recheckAll();
 }
 
+function disconnectBoard(status){
+  if (disconnecting) return disconnecting;
+  disconnecting = cleanupBoard(status).finally(() => {
+    disconnecting = null;
+    setConnected(false);
+  });
+  setConnected(false);
+  return disconnecting;
+}
+async function cleanupBoard(status){
+  const { port, transport } = S;
+  setConnected(false);
+  try {
+    await stopMonitor();
+    if (transport) await transport.disconnect();
+    else if (port?.readable || port?.writable) await port.close();
+  } catch(e){ log('debug','serial','Port cleanup:', e.message); }
+  S.port = S.transport = S.loader = S.info = S.flashMB = null;
+  S.reader = null;
+  S.sim = false;
+  monBuf = '';
+  eraseArm = 0;
+  $('#bErase').textContent = 'Erase entire flash';
+  IMU.reset(); JOY.reset();
+  pill('#pPort', status === 'Unplugged' ? 'bad' : '', status);
+  recheckAll();
+}
 $('#bDisconnect').onclick = async () => {
-  try { await stopMonitor(); if (S.transport) await S.transport.disconnect(); else if (S.port?.readable) await S.port.close(); }
-  catch(e){ log('warn','serial','Disconnect error', e.message); }
-  S.port=S.transport=S.loader=null; S.info=null; setConnected(false); pill('#pPort','','No port'); log('info','serial','Disconnected'); recheckAll();
+  setSerialBusy(true);
+  try { await disconnectBoard('No port'); log('info','serial','Disconnected'); }
+  finally { setSerialBusy(false); }
 };
 
 /* ---------- flash ---------- */
 $('#bFlash').onclick = async () => {
   const rowsEl=[...filesEl.children].filter(r=>r.children[2].files[0]);
   if (!rowsEl.length && !S.sim){ log('warn','flash','Choose at least one .bin file first.'); return; }
-  for (const r of rowsEl) await r._recheck();
-  const rows=rowsEl.map(r=>({ name:r.children[0].value, addr:parseInt(r.children[1].value), file:r._file, bytes:r._bytes, check:r._check }));
-  const problems=rows.flatMap(r=>r.check.errors.map(e=>`${r.file.name}: ${e}`));
-  const sorted=[...rows].filter(r=>!isNaN(r.addr)).sort((a,b)=>a.addr-b.addr);
-  for (let i=1;i<sorted.length;i++){ const a=sorted[i-1], b=sorted[i]; if (a.addr+a.bytes.length > b.addr) problems.push(`${a.file.name} (0x${a.addr.toString(16)}–0x${(a.addr+a.bytes.length).toString(16)}) overlaps ${b.file.name} at 0x${b.addr.toString(16)}.`); }
-  if (problems.length){ step('flash','err'); setSum('err', `Blocked, nothing was written. ${problems[0]}`); log('error','verify',`Flash blocked: ${problems.length} problem(s). Nothing was written.`, problems); return; }
-  if (rows.length) log('ok','verify',`${rows.length} image(s) passed pre-flash checks`, rows.map(r=>r.check.summary));
-  step('flash','run'); $('#bFlash').disabled=true; const t0=performance.now();
-  IMU.reset(); JOY.reset();
+  setSerialBusy(true);
   try {
+    for (const r of rowsEl) await r._recheck();
+    const rows=rowsEl.map(r=>({ name:r.children[0].value, addr:parseInt(r.children[1].value), file:r._file, bytes:r._bytes, check:r._check }));
+    const problems=rows.flatMap(r=>r.check.errors.map(e=>`${r.file.name}: ${e}`));
+    const sorted=[...rows].filter(r=>!isNaN(r.addr)).sort((a,b)=>a.addr-b.addr);
+    for (let i=1;i<sorted.length;i++){ const a=sorted[i-1], b=sorted[i]; if (a.addr+a.bytes.length > b.addr) problems.push(`${a.file.name} (0x${a.addr.toString(16)}–0x${(a.addr+a.bytes.length).toString(16)}) overlaps ${b.file.name} at 0x${b.addr.toString(16)}.`); }
+    if (problems.length){ step('flash','err'); setSum('err', `Blocked, nothing was written. ${problems[0]}`); log('error','verify',`Flash blocked: ${problems.length} problem(s). Nothing was written.`, problems); return; }
+    if (rows.length) log('ok','verify',`${rows.length} image(s) passed pre-flash checks`, rows.map(r=>r.check.summary));
+    if (!connected || disconnecting) throw new Error('Board disconnected before the flash could start.');
+    const eraseAll = $('#eraseAll').checked;
+    if (!S.sim && (eraseAll || rows.some(r => r.check.kind === 'merged')) &&
+        !window.confirm('This factory flash will clear saved Wi-Fi settings and other data. Continue?')) return;
+    step('flash','run'); const t0=performance.now();
+    IMU.reset(); JOY.reset();
     if (S.sim) { await simFlash(rows); }
     else {
       await ensureLoader();
       const fileArray = rows.map(r=>({ data:u8ToStr(r.bytes), address:r.addr }));
       const total = fileArray.reduce((a,f)=>a+f.data.length,0);
       log('info','flash',`Writing ${fileArray.length} image(s), ${total.toLocaleString()} bytes`, rows.map(r=>`${r.name}@0x${r.addr.toString(16)}`));
-      await S.loader.writeFlash({ fileArray, flashSize:'keep', flashMode:'keep', flashFreq:'keep', eraseAll:$('#eraseAll').checked, compress:true,
+      await S.loader.writeFlash({ fileArray, flashSize:'keep', flashMode:'keep', flashFreq:'keep', eraseAll, compress:true,
         reportProgress:(i,w,t)=>progress(i,w,t,fileArray.length) });
       log('info','flash','Opening the monitor, then resetting into the new firmware');
       await openMonitor(); await hardReset();
@@ -1071,7 +1120,7 @@ $('#bFlash').onclick = async () => {
     const proj = rows.map(r=>r.check.project).find(Boolean);
     upsertReg({ ...currentReg(), fw: proj || rows[0]?.file?.name || 'sim-0.1.0.bin', seen:Date.now() });
   } catch(err){ failStep(err); $('#progTxt').textContent='Failed. See event log.'; }
-  finally { $('#bFlash').disabled=false; }
+  finally { setSerialBusy(false); }
 };
 function progress(i,w,t,n){ const pct=Math.round(w/t*100); $('#prog').style.width=pct+'%'; $('#progTxt').textContent=`Image ${i+1}/${n} · ${pct}% · ${w.toLocaleString()} / ${t.toLocaleString()} B`; if(pct%25===0) log('debug','flash',`Image ${i+1} ${pct}%`); }
 async function hardReset(){
@@ -1143,6 +1192,7 @@ async function openMonitor(){
 async function stopMonitor(){ if (!S.monitoring && !S.monLoop) return; S.monitoring=false; setMonBtns(); try{ await S.reader?.cancel(); }catch{} try{ await S.monLoop; }catch{} S.monLoop=null; }
 $('#bMon').onclick = () => (S.monitoring ? stopMonitor() : openMonitor()).catch(e=>log('error','monitor',e.message));
 async function serialSendLine(line){
+  if (serialBusy) throw new Error('Wait for the current board operation to finish.');
   if (IMU.simCmd(line) || JOY.simCmd(line)) return;
   if (S.sim) { try { return simDevice(JSON.parse(line)); } catch { return; } }
   if (!S.port) throw new Error('No board connected. Click Connect board in Setup first.');
@@ -1311,6 +1361,24 @@ function checkHdr(h, label, t, errors){
   if (t.rev!=null && h.maxRev && h.maxRev!==0xFFFF && t.rev > h.maxRev) errors.push(`${L} supports chip revisions up to v${fmtRev(h.maxRev)}; this chip is v${fmtRev(t.rev)}.`);
   if (h.flashMB && h.flashMB > t.flashMB) errors.push(`${L} header expects ${h.flashMB} MB flash; the board has ${t.flashMB} MB${t.flashAssumed?' (assumed)':''}.`);
 }
+function appImageSize(bytes, start, segments){
+  if (segments < 1 || segments > 16) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let end = start + 24;
+  let checksum = 0xEF;
+  for (let i = 0; i < segments; i++){
+    if (end + 8 > bytes.length) return null;
+    const length = view.getUint32(end + 4, true);
+    end += 8;
+    if (end + length > bytes.length) return null;
+    for (const value of bytes.subarray(end, end + length)) checksum ^= value;
+    end += length;
+  }
+  const checksumOffset = start + (Math.ceil((end - start + 1) / 16) * 16) - 1;
+  const imageEnd = checksumOffset + 1 + (bytes[start + 23] === 1 ? 32 : 0);
+  if (imageEnd > bytes.length || bytes[checksumOffset] !== checksum) return null;
+  return imageEnd - start;
+}
 function inspectImage(u8, fname, addr){
   const t=target(), errors=[], warns=[]; let kind='unknown', summary='', desc=null;
   const kb = (u8.length/1024).toFixed(0)+' KB', hx = a => '0x'+a.toString(16);
@@ -1335,10 +1403,13 @@ function inspectImage(u8, fname, addr){
       const ah = imgHdr(u8, app.offset);
       if (!ah) errors.push(`No app image at ${hx(app.offset)} (partition "${app.label}").`);
       else { checkHdr(ah, 'app', t, errors); desc = appDesc(u8, app.offset);
-        let end = Math.min(u8.length, app.offset+app.size); while (end > app.offset && u8[end-1]===0xFF) end--;
-        if (app.offset+app.size <= u8.length && end-app.offset > app.size) errors.push(`App (${fmtMB(end-app.offset)}) is larger than its ${fmtMB(app.size)} partition.`); }
+        const size = appImageSize(u8, app.offset, ah.segs);
+        if (size === null) errors.push('App segments are truncated or the image checksum is invalid.');
+        else if (size > app.size) errors.push(`App (${size} bytes) exceeds its ${app.size}-byte partition.`);
+      }
     }
     parts.forEach(p=>{ if (p.offset+p.size > t.flashMB*1048576) errors.push(`Partition "${p.label}" ends past the ${t.flashMB} MB flash. Pick a partition scheme for 4 MB.`); });
+    if (parts.some(p => p.type === 1 && p.sub === 2 && p.offset < u8.length)) warns.push('Factory image overwrites NVS, including saved Wi-Fi settings.');
     if (addr!==0) errors.push(`Merged images must be written at 0x0, not ${hx(addr)}.`);
     summary = `Merged image · ${kb} · partitions: ${parts.map(p=>p.label).join(', ')||'none'}` + (desc ? ` · ${desc.project} ${desc.version} · IDF ${desc.idf} · built ${desc.date} ${desc.time}` : '');
   } else if (u8[0]===0xAA && u8[1]===0x50) {
@@ -1350,6 +1421,7 @@ function inspectImage(u8, fname, addr){
     const h = imgHdr(u8,0); checkHdr(h, 'image', t, errors); desc = appDesc(u8,0);
     if (desc) {
       kind='app'; summary = `App · ${desc.project} ${desc.version} · IDF ${desc.idf} · ${kb}`;
+      if (appImageSize(u8, 0, h.segs) === null) errors.push('App segments are truncated or the image checksum is invalid.');
       if (addr < 0x10000) errors.push(`An app below 0x10000 would overwrite the bootloader or partition table (you set ${hx(addr)}).`);
       else if (addr!==0x10000) warns.push(`Arduino's default app slot is 0x10000. Check your partition table for ${hx(addr)}.`);
     } else {
@@ -1363,7 +1435,7 @@ function inspectImage(u8, fname, addr){
     summary='Unknown file';
     errors.push('Not a recognised ESP32 image (no 0xE9 header). Pick the .bin from an ESP32 build.');
   }
-  if (isNaN(addr)) errors.push('Offset is not a number. Use hex like 0x10000.');
+  if (!Number.isSafeInteger(addr) || addr < 0 || addr % 0x1000 !== 0) errors.push('Use a non-negative offset aligned to a 4 KiB flash sector, such as 0x10000.');
   else if (!['source','hex','elf','unknown'].includes(kind) && addr+u8.length > t.flashMB*1048576) errors.push(`Ends at ${hx(addr+u8.length)}, past the end of ${t.flashMB} MB flash.`);
   return { kind, summary, errors, warns, project: desc?.project || null };
 }
@@ -1404,7 +1476,7 @@ $('#bErase').onclick = async () => {
     log('warn','erase','Erasing removes the firmware and saved settings (Wi-Fi in NVS). Click again within 4 s to confirm.');
     return;
   }
-  eraseArm=0; b.textContent='Erase entire flash'; b.disabled=true; step('flash','run'); $('#progTxt').textContent='Erasing… this takes 10–30 s';
+  eraseArm=0; b.textContent='Erase entire flash'; setSerialBusy(true); step('flash','run'); $('#progTxt').textContent='Erasing… this takes 10–30 s';
   const t0=performance.now();
   try {
     IMU.reset(); JOY.reset();
@@ -1413,7 +1485,7 @@ $('#bErase').onclick = async () => {
     $('#progTxt').textContent='Erased. Flash new firmware next.'; step('flash','ok');
     upsertReg({ ...currentReg(), fw:'(erased)', seen:Date.now() });
   } catch(e){ failStep(e); $('#progTxt').textContent='Erase failed. See event log.'; }
-  finally { b.disabled=!S.port && !S.sim; }
+  finally { setSerialBusy(false); }
 };
 
 /* ---------- shared: 3D arena (tilting plane + ball) and monitor pause ---------- */
@@ -1912,7 +1984,7 @@ const startTab = (location.hash||'').slice(1) || LS.get('lab.tab','setup');
 if (TABS.includes(startTab)) showTab(startTab);
 
 $('#bCopyFw').onclick = () => copy($('#fwCode').textContent, 'Firmware sketch');
-navigator.serial?.addEventListener?.('disconnect', e => { if (e.target===S.port || e.port===S.port){ log('warn','serial','Board unplugged'); setConnected(false); pill('#pPort','bad','Unplugged'); S.port=S.transport=S.loader=null; } });
+navigator.serial?.addEventListener?.('disconnect', e => { if (e.target===S.port || e.port===S.port){ log('warn','serial','Board unplugged'); void disconnectBoard('Unplugged'); } });
 })();
 </script>
 </body></html>
